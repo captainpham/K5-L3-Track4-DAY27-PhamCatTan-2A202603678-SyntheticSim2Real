@@ -10,8 +10,8 @@ def channel_mean_std(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     Độ lệch chuẩn mỗi kênh được chặn dưới bởi 1e-6 để tránh chia cho 0.
     """
     X = np.asarray(X, dtype=float)
-    mean = np.full(X.shape[1], X.mean(), dtype=float)
-    std = np.full(X.shape[1], max(float(X.std()), 1e-6), dtype=float)
+    mean = np.mean(X, axis=0)
+    std = np.maximum(np.std(X, axis=0), 1e-6)
     return mean, std
 
 
@@ -28,7 +28,21 @@ def sanitize_sim_pool(
     Trả về `(clean_embs, clean_labels, stats)` với `stats` gồm:
         `total`, `dropped_nonfinite`, `dropped_outlier`, `kept` (mẫu nonfinite ưu tiên đếm trước outlier).
     """
-    raise NotImplementedError("TODO CP4: sanitize_sim_pool")
+    X = np.asarray(sim_embs, dtype=float)
+    y = np.asarray(sim_labels)
+    finite_row = np.all(np.isfinite(X), axis=1)
+    nonfinite_row = ~finite_row
+    outlier_row = np.zeros(len(X), dtype=bool)
+    if np.any(finite_row):
+        outlier_row[finite_row] = np.any(np.abs(X[finite_row]) > max_abs, axis=1)
+    keep_row = finite_row & (~outlier_row)
+    stats = {
+        "total": int(len(X)),
+        "dropped_nonfinite": int(np.sum(nonfinite_row)),
+        "dropped_outlier": int(np.sum(outlier_row)),
+        "kept": int(np.sum(keep_row)),
+    }
+    return X[keep_row].copy(), y[keep_row].copy(), stats
 
 
 def estimate_real_gap(
@@ -48,7 +62,30 @@ def estimate_real_gap(
 
     Trả về dict chứa các khoá trên.
     """
-    raise NotImplementedError("TODO CP4: estimate_real_gap")
+    S = np.asarray(sim_embs, dtype=float)
+    R = np.asarray(real_unlabeled_embs, dtype=float)
+    active_mask = np.abs(R) > zero_tol
+    dropout_p = float(np.mean(~active_mask)) if R.size > 0 else 0.0
+    sim_mean, sim_std = channel_mean_std(S)
+
+    d = R.shape[1]
+    real_active_mean = np.zeros(d, dtype=float)
+    real_active_std = np.ones(d, dtype=float)
+    for j in range(d):
+        vals = R[active_mask[:, j], j]
+        if vals.size > 0:
+            real_active_mean[j] = float(np.mean(vals))
+            real_active_std[j] = max(float(np.std(vals)), 1e-6)
+
+    mean_l2_gap = float(np.linalg.norm(real_active_mean - sim_mean))
+    return {
+        "dropout_p": dropout_p,
+        "sim_mean": sim_mean,
+        "sim_std": sim_std,
+        "real_active_mean": real_active_mean,
+        "real_active_std": real_active_std,
+        "mean_l2_gap": mean_l2_gap,
+    }
 
 
 def apply_targeted_dr(
@@ -67,4 +104,18 @@ def apply_targeted_dr(
         4. Giả lập rớt tín hiệu cảm biến: lấy `drop_mask = rng.random(S.shape) < dropout_p`, gán `X[drop_mask] = 0.0`.
         5. Trả về `X` (kiểu float).
     """
-    raise NotImplementedError("TODO CP4: apply_targeted_dr")
+    rng = np.random.default_rng(seed)
+    S = np.asarray(sim_embs, dtype=float)
+    sim_mean = np.asarray(gap_stats["sim_mean"], dtype=float)
+    sim_std = np.maximum(np.asarray(gap_stats["sim_std"], dtype=float), 1e-6)
+    real_active_mean = np.asarray(gap_stats["real_active_mean"], dtype=float)
+    real_active_std = np.asarray(gap_stats["real_active_std"], dtype=float)
+    dropout_p = float(gap_stats["dropout_p"])
+
+    Z = (S - sim_mean) / sim_std
+    scale = rng.uniform(1.0 - jitter_range, 1.0 + jitter_range, size=S.shape)
+    shift = rng.normal(0.0, jitter_range, size=S.shape) * real_active_std
+    X = Z * (real_active_std * scale) + real_active_mean + shift
+    drop_mask = rng.random(S.shape) < dropout_p
+    X[drop_mask] = 0.0
+    return X.astype(float)
